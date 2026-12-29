@@ -1,0 +1,10 @@
+.venv/
+recordings/
+__pycache__/
+sessions/
+wheels/
+brainflow-*/
+build-arm64/
+*.whl
+*.tar.gz
+*.log

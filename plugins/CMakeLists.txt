@@ -9,3 +9,9 @@ list(APPEND CMAKE_CXX_FLAGS ${GAZEBO_CXX_FLAGS})
 
 add_library(BetaflightPlugin SHARED BetaflightPlugin.cc)
 target_link_libraries(BetaflightPlugin ${GAZEBO_LIBRARIES})
+
+add_library(DroneOrbitCameraPlugin SHARED DroneOrbitCameraPlugin.cc)
+target_link_libraries(DroneOrbitCameraPlugin ${GAZEBO_LIBRARIES})
+
+add_library(FlowSensorPlugin SHARED FlowSensorPlugin.cc)
+target_link_libraries(FlowSensorPlugin ${GAZEBO_LIBRARIES})

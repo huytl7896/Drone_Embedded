@@ -37,6 +37,8 @@ typedef SSIZE_T ssize_t;
 #endif
 
 #include <mutex>
+#include <cmath>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <sdf/sdf.hh>
@@ -108,12 +110,11 @@ struct fdmPacket
   /// \brief Model position in NED frame
   double positionXYZ[3];
 
-	double escTemperature[4];
-	double escVoltage[4];
-	double escCurrent[4];
-	double escConsumption[4];
-	double escRpm[4];
+  double pressure;
 };
+
+static_assert(sizeof(fdmPacket) == 18 * sizeof(double),
+    "FDM packet must match Betaflight SITL");
 
 /// \brief Rotor class
 class Rotor
@@ -252,6 +253,8 @@ class gazebo::BetaflightPluginPrivate
 
   /// \brief Socket handle
   public: int handle;
+  public: bool geographicGps = false;
+  public: bool disableGps = false;
 
   /// \brief Pointer to an IMU sensor
   public: sensors::ImuSensorPtr imuSensor;
@@ -261,7 +264,7 @@ class gazebo::BetaflightPluginPrivate
   public: bool arduCopterOnline;
 
   /// \brief number of times ArduCotper skips update
-  public: int connectionTimeoutCount;
+  public: std::chrono::steady_clock::time_point lastMotorPacket;
 
   /// \brief number of times ArduCotper skips update
   /// before marking ArduCopter offline
@@ -290,7 +293,7 @@ BetaflightPlugin::BetaflightPlugin()
 
   this->dataPtr->arduCopterOnline = false;
 
-  this->dataPtr->connectionTimeoutCount = 0;
+  this->dataPtr->lastMotorPacket = std::chrono::steady_clock::now();
 
   setsockopt(this->dataPtr->handle, SOL_SOCKET, SO_REUSEADDR,
      reinterpret_cast<const char *>(&one), sizeof(one));
@@ -317,6 +320,8 @@ void BetaflightPlugin::Load(physics::ModelPtr _model, sdf::ElementPtr _sdf)
   GZ_ASSERT(_sdf, "BetaflightPlugin _sdf pointer is null");
 
   this->dataPtr->model = _model;
+  getSdfParam<bool>(_sdf, "geographicGps", this->dataPtr->geographicGps, false);
+  getSdfParam<bool>(_sdf, "disableGps", this->dataPtr->disableGps, false);
 
   // per rotor
   if (_sdf->HasElement("rotor"))
@@ -483,8 +488,9 @@ void BetaflightPlugin::OnUpdate()
     {
       this->ApplyMotorForces((curTime -
         this->dataPtr->lastControllerUpdateTime).Double());
-      this->SendState();
     }
+    // SITL needs sensor data before it can produce its first motor command.
+    this->SendState();
   }
 
   this->dataPtr->lastControllerUpdateTime = curTime;
@@ -497,7 +503,7 @@ void BetaflightPlugin::ResetPIDs()
   for (size_t i = 0; i < this->dataPtr->rotors.size(); ++i)
   {
     this->dataPtr->rotors[i].cmd = 0;
-    // this->dataPtr->rotors[i].pid.Reset();
+    this->dataPtr->rotors[i].pid.Reset();
   }
 }
 
@@ -520,83 +526,47 @@ void BetaflightPlugin::ApplyMotorForces(const double _dt)
 /////////////////////////////////////////////////
 void BetaflightPlugin::ReceiveMotorCommand()
 {
-  // Added detection for whether ArduCopter is online or not.
-  // If ArduCopter is detected (receive of fdm packet from someone),
-  // then socket receive wait time is increased from 1ms to 1 sec
-  // to accomodate network jitter.
-  // If ArduCopter is not detected, receive call blocks for 1ms
-  // on each call.
-  // Once ArduCopter presence is detected, it takes this many
-  // missed receives before declaring the FCS offline.
-
-  ServoPacket pkt;
-  int waitMs = 1;
-  if (this->dataPtr->arduCopterOnline)
+  // Never stall the physics thread waiting for SITL. Consume the newest
+  // complete command so buffered packets cannot add control latency.
+  ServoPacket newest{};
+  bool received = false;
+  const ssize_t expected = sizeof(float) * this->dataPtr->rotors.size();
+  for (unsigned count = 0; count < 64; ++count)
   {
-    // increase timeout for receive once we detect a packet from
-    // ArduCopter FCS.
-    waitMs = 1000;
-  }
-  else
-  {
-    // Otherwise skip quickly and do not set control force.
-    waitMs = 1;
-  }
-  ssize_t recvSize = this->dataPtr->Recv(&pkt, sizeof(ServoPacket), waitMs);
-  ssize_t expectedPktSize =
-    sizeof(pkt.motorSpeed[0])*this->dataPtr->rotors.size();
-  if ((recvSize == -1) || (recvSize < expectedPktSize))
-  {
-    // didn't receive a packet
-    // gzerr << "no packet\n";
-    if (recvSize != -1)
+    ServoPacket packet{};
+    const auto size = this->dataPtr->Recv(&packet, sizeof(packet), 0);
+    if (size < 0)
+      break;
+    if (size >= expected)
     {
-      gzerr << "received bit size (" << recvSize << ") to small,"
-            << " controller expected size (" << expectedPktSize << ").\n";
-    }
-
-    gazebo::common::Time::NSleep(100);
-    if (this->dataPtr->arduCopterOnline)
-    {
-      gzwarn << "Broken ArduCopter connection, count ["
-             << this->dataPtr->connectionTimeoutCount
-             << "/" << this->dataPtr->connectionTimeoutMaxCount
-             << "]\n";
-      if (++this->dataPtr->connectionTimeoutCount >
-        this->dataPtr->connectionTimeoutMaxCount)
-      {
-        this->dataPtr->connectionTimeoutCount = 0;
-        this->dataPtr->arduCopterOnline = false;
-        gzwarn << "Broken ArduCopter connection, resetting motor control.\n";
-        this->ResetPIDs();
-      }
+      newest = packet;
+      received = true;
     }
   }
-  else
+  const auto now = std::chrono::steady_clock::now();
+  if (received)
   {
+    this->dataPtr->lastMotorPacket = now;
     if (!this->dataPtr->arduCopterOnline)
+      gzdbg << "Betaflight controller online detected.\n";
+    this->dataPtr->arduCopterOnline = true;
+    for (size_t i = 0; i < this->dataPtr->rotors.size() && i < MAX_MOTORS; ++i)
     {
-      gzdbg << "ArduCopter controller online detected.\n";
-      // made connection, set some flags
-      this->dataPtr->connectionTimeoutCount = 0;
-      this->dataPtr->arduCopterOnline = true;
+      const double speed = newest.motorSpeed[i];
+      this->dataPtr->rotors[i].cmd = std::isfinite(speed) ?
+          this->dataPtr->rotors[i].maxRpm * std::max(-1.0, std::min(1.0, speed)) : 0;
     }
-
-    // compute command based on requested motorSpeed
-    for (unsigned i = 0; i < this->dataPtr->rotors.size(); ++i)
-    {
-      if (i < MAX_MOTORS)
-      {
-        // std::cout << i << ": " << pkt.motorSpeed[i] << "\n";
-        this->dataPtr->rotors[i].cmd = this->dataPtr->rotors[i].maxRpm *
-          pkt.motorSpeed[i];
-      }
-      else
-      {
-        gzerr << "too many motors, skipping [" << i
-              << " > " << MAX_MOTORS << "].\n";
-      }
-    }
+  }
+  else if (this->dataPtr->arduCopterOnline &&
+      std::chrono::duration<double>(now - this->dataPtr->lastMotorPacket).count()
+        > std::max(0.1, 0.05 * this->dataPtr->connectionTimeoutMaxCount))
+  {
+    this->dataPtr->arduCopterOnline = false;
+    this->ResetPIDs();
+    // Clear the applied effort too; a lost sender must not leave a force set.
+    for (auto &rotor : this->dataPtr->rotors)
+      rotor.joint->SetForce(0, 0);
+    gzwarn << "Betaflight motor packets timed out; motor control reset.\n";
   }
 }
 
@@ -604,7 +574,7 @@ void BetaflightPlugin::ReceiveMotorCommand()
 void BetaflightPlugin::SendState() const
 {
   // send_fdm
-  fdmPacket pkt;
+  fdmPacket pkt{};
 
   pkt.timestamp = this->dataPtr->model->GetWorld()->SimTime().Double();
 
@@ -694,18 +664,48 @@ void BetaflightPlugin::SendState() const
   pkt.velocityXYZ[1] = velNEDFrame.Y();
   pkt.velocityXYZ[2] = velNEDFrame.Z();
 
-  // Emulate ESC Sensor
-  
-  pkt.escTemperature[4] = {};
-  pkt.escVoltage[4] = {};
-  pkt.escCurrent[4]  = {}; 
-  pkt.escConsumption[4] = {};
+  pkt.pressure = 101325.0;
 
-  for (size_t i = 0; i < this->dataPtr->rotors.size(); ++i)
+  if (this->dataPtr->geographicGps)
   {
-	  //Angular velocity is returned in rad/s
-    pkt.escRpm[i] = this->dataPtr->rotors[i].joint->GetVelocity(0);// * RADSEC2RPM; 
-	//gzdbg << "GZ Motor " << i << " RPM " << pkt.escRpm[i] << "\n";
+    // SITL negates every accelerometer axis. Our IMU is FRD (Rx(pi)),
+    // so pre-negate X to give its NWU estimator the correct specific force.
+    pkt.imuLinearAccelerationXYZ[0] = -linearAccel.X();
+    // Its attitude/yaw controllers use CCW-positive body yaw (NWU).
+    pkt.imuAngularVelocityRPY[2] = -angularVel.Z();
+    // Current Gazebo-bridge SITL expects geographic GPS plus ENU velocity.
+    // Its bridge mirrors spherical coordinates about the initial origin;
+    // mirror here as well so East/North agree with its corrected GPS feed.
+    // Read the rigid body directly. This SITL bridge applies Rz(+pi/2)
+    // where ENU->NWU needs Rz(-pi/2); pre-rotate its world frame by pi so
+    // the synthetic compass agrees with geographic GPS (body +X is East).
+    const auto bodyPose = this->dataPtr->model->GetLink()->WorldPose();
+    const auto pos = bodyPose.Pos();
+    const auto bridgeRotation = ignition::math::Quaterniond(0, 0, IGN_PI) * bodyPose.Rot();
+    pkt.imuOrientationQuat[0] = bridgeRotation.W();
+    pkt.imuOrientationQuat[1] = bridgeRotation.X();
+    pkt.imuOrientationQuat[2] = -bridgeRotation.Y();
+    pkt.imuOrientationQuat[3] = -bridgeRotation.Z();
+    constexpr double latitude = 47.397742;
+    constexpr double longitude = 8.545594;
+    constexpr double radius = 6378137.0;
+    pkt.positionXYZ[0] = longitude - pos.X() / (radius * std::cos(latitude * IGN_PI / 180.0)) * 180.0 / IGN_PI;
+    pkt.positionXYZ[1] = latitude - pos.Y() / radius * 180.0 / IGN_PI;
+    pkt.positionXYZ[2] = pos.Z();
+    pkt.velocityXYZ[0] = velGazeboWorldFrame.X();
+    pkt.velocityXYZ[1] = velGazeboWorldFrame.Y();
+    pkt.velocityXYZ[2] = velGazeboWorldFrame.Z();
+    pkt.pressure = 101325.0 * std::pow(1.0 - 2.25577e-5 * pos.Z(), 5.25588);
+  }
+
+  if (this->dataPtr->disableGps)
+  {
+    // Invalid geographic coordinates prevent virtual GPS synthesis in SITL.
+    // Z remains an input to the virtual barometer; XY velocity is unavailable.
+    pkt.positionXYZ[0] = 1000;
+    pkt.positionXYZ[1] = 1000;
+    pkt.velocityXYZ[0] = 0;
+    pkt.velocityXYZ[1] = 0;
   }
 
   struct sockaddr_in sockaddr;

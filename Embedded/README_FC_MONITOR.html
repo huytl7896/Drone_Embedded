@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Desk Monitor commands</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+  body { max-width: 850px; margin: 40px auto; padding: 0 18px; }
+  section { margin: 24px 0; }
+  .heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  h2 { font-size: 1.1rem; }
+  button { padding: 6px 14px; cursor: pointer; }
+  pre { margin: 0; padding: 15px; overflow-x: auto; border: 1px solid GrayText; border-radius: 8px; }
+</style>
+<h1>Flight Desk Monitor commands</h1>
+<p>Remove the propellers before bench control. Open both terminals on the laptop. Wait for <code>Monitor listening on 18766</code> in Terminal 1 before running Terminal 2.</p>
+<section>
+  <div class="heading"><h2>Terminal 1 · Jetson service</h2><button type="button" aria-label="Copy Terminal 1 command">Copy</button></div>
+  <pre><code>cd ~/aeroloop_gazebo_classic
+tar -C Launch/UI -czf - fc_monitor.py fc_bench.py app.py transport.py landing.py |
+  ssh -o ExitOnForwardFailure=yes \
+      -L 127.0.0.1:18766:127.0.0.1:18766 \
+      h115labrehab@100.123.93.32 &#x27;
+    set -eu
+    workdir=$(mktemp -d)
+    trap &#x27;\&#x27;&#x27;rm -rf &quot;$workdir&quot;&#x27;\&#x27;&#x27; EXIT
+    tar -xzf - -C &quot;$workdir&quot;
+    /usr/bin/python3 -u &quot;$workdir/fc_monitor.py&quot; --serve --control --uart /dev/ttyTHS1
+  &#x27;</code></pre>
+</section><section>
+  <div class="heading"><h2>Terminal 2 · Laptop UI</h2><button type="button" aria-label="Copy Terminal 2 command">Copy</button></div>
+  <pre><code>cd ~/aeroloop_gazebo_classic
+/usr/bin/python3 Launch/UI/fc_monitor.py</code></pre>
+</section>
+<p id="status" role="status"></p>
+<p><a href="README_FC_MONITOR.md">Setup and troubleshooting</a></p>
+<script>
+  for (const section of document.querySelectorAll('section')) {
+    const button = section.querySelector('button');
+    const code = section.querySelector('code');
+    button.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        document.querySelector('#status').textContent = button.getAttribute('aria-label').replace('Copy', 'Copied') + '.';
+      } catch {
+        const selection = window.getSelection();
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+        document.querySelector('#status').textContent = 'Command selected. Press Ctrl+C to copy.';
+      }
+    });
+  }
+</script>
+</html>

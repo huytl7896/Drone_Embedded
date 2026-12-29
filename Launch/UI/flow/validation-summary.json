@@ -1,0 +1,25 @@
+{
+  "checks": {
+    "gps_disabled": true,
+    "hover_drift_under_15cm": true,
+    "hover_altitude_span_under_25cm": true,
+    "horizontal_command_moves_over_10cm": true,
+    "lateral_command_moves_over_10cm": true,
+    "settled_brake_drift_under_25cm": true,
+    "flow_loss_detected": true,
+    "flow_recovery": true,
+    "tof_loss_detected": true,
+    "tof_recovery": true,
+    "texture_loss_detected": true,
+    "texture_recovery": true
+  },
+  "hover_drift_m": 0.0024119587475742695,
+  "brake_drift_m": 0.02387076035655344,
+  "hover_altitude_span_m": 0.051610000000000045,
+  "move_distance_m": 0.9736213837955697,
+  "lateral_distance_m": 0.8743963738488397,
+  "passed": true,
+  "date": "2026-11-04",
+  "source_commit": "c51025189 (local working tree)",
+  "binary_sha256": "a1cb0440110f9bb859d5dd2f681a3ae33629be1978633f75638a2ef116f3a36a"
+}

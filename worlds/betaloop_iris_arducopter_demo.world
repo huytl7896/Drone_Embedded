@@ -57,7 +57,8 @@ to fly iris with a ps2 joystick.
   <world name="default">
     <gui>
       <camera name="user_camera">
-        <pose>-5 0 1 0 0.2 0</pose>
+        <pose>-2.5 -2.5 1.8 0 0.47 0.7854</pose>
+        <view_controller>orbit</view_controller>
       </camera>
     </gui>
     <physics type="ode">

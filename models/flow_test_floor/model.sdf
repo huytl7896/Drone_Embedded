@@ -1,0 +1,1 @@
+<sdf version="1.6"><model name="flow_test_floor"><static>true</static><link name="floor"/></model></sdf>

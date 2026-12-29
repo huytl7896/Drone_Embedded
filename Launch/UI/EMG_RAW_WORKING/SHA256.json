@@ -1,0 +1,8 @@
+{
+  "README.md": "ce6ae767650da7be3b222100c5522d3c04c68721510f6138dfacb7b17e734845",
+  "data/OpenBCI-RAW-2026-11-06_13-26-30.txt": "b0a530f8d3c3c28cc4e57a131dfbb1955fcaefad004929f2b43ec009f63ecadd",
+  "emg/__init__.py": "44a7296c0cf058b3b55a24c193453020fb65cf586e2e33f14fd18fb25670f04b",
+  "emg/analyze_recordings.py": "029ba134d32827d55e3b51519f2afeed9ae3c5d5355153b065be4adb4dbd3dbc",
+  "emg/raw_test.py": "953d474c42df7bd72771b5750a06d037289388c1163ac786648ea107bfe0fec5",
+  "run.sh": "6ab76f0fb2258a7302d72e450abe5c95624f1c1a162717cd35d671fd713069a9"
+}

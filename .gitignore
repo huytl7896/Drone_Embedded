@@ -1,7 +1,19 @@
 *.egg-info/
 *.pyc
+__pycache__/
 **/.gazebo/*
 **/.sdformat/*
 **/.config/*
 **/build/*
+.vscode/
 
+# Flight Desk runtime state and logs
+Launch/UI/.logs/
+Launch/UI/.state/
+Launch/UI/.state-flow/
+Launch/UI/.state-altitude/
+Launch/UI/Log/
+
+# Large local recordings and report exports
+Launch/UI/EMG_RAW_WORKING/data/
+*.docx
