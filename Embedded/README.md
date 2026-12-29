@@ -1,25 +1,25 @@
-# EMG test — các lệnh chạy
+# EMG Test — Run Commands
 
-## 1. Chạy riêng trên máy Huy, không dùng Jetson
+## 1. Local standalone run (no Jetson)
 
-Cắm dongle vào máy Huy. Mở OpenBCI GUI, kết nối Cyton rồi bật **Start Data Stream**.
+Plug the Cyton USB dongle into the laptop. Open the OpenBCI GUI, connect to the Cyton, and enable **Start Data Stream**.
 
-Trong widget **Networking** chọn **UDP / TimeSeriesRaw / 127.0.0.1 / 12346**, bật **Start Networking**. Trong System Control Panel, BrainFlow Streamer chọn **File** để không gửi lẫn dữ liệu nhị phân.
+In the **Networking** widget, select **UDP / TimeSeriesRaw / 127.0.0.1 / 12346**, then click **Start Networking**. In the System Control Panel, set BrainFlow Streamer to **File** to avoid mixing binary packets into the stream.
 
-Mở terminal trên máy Huy:
+Open a terminal on the laptop:
 
 ```bash
 cd ~/aeroloop_gazebo_classic/Launch/UI/EMG_RAW_WORKING
 ./run.sh
 ```
 
-UI tên **Aeroloop · Raw EMG gesture test**. Nếu chưa nghe, bấm **START LISTENING**. Calibration lần lượt **RELAXED → EXTENDED → CLOSED**, mỗi lần **2 giây chuẩn bị + 8 giây giữ**. Chờ hoàn tất từng lần, rồi thử lại theo thứ tự khác.
+The UI window is titled **Aeroloop · Raw EMG gesture test**. If it is not listening yet, click **START LISTENING**. Calibrate in order **RELAXED → EXTENDED → CLOSED**, each capture takes **2 s preparation + 8 s hold**. Wait for each capture to finish before starting the next, then test gestures again in a different order.
 
-Bản chạy độc lập đã lưu code và file raw train trong `Launch/UI/EMG_RAW_WORKING/`. Không cần Jetson hay SSH. Phần mềm này không tự cấu hình Cyton: trong OpenBCI Hardware Settings đặt **CH1–CH4 ON / Normal, Bias Include OFF, SRB2 OFF; CH5–CH8 OFF**, giữ gain/SRB1 phù hợp như phiên đã thu. Calibration cần làm lại mỗi lần mở hoặc đổi cấu hình/vị trí cảm biến.
+This standalone copy stores both code and the raw training recording in `Launch/UI/EMG_RAW_WORKING/`. No Jetson or SSH is required. This script does not auto-configure the Cyton: in OpenBCI Hardware Settings, set **CH1–CH4 ON / Normal, Bias Include OFF, SRB2 OFF; CH5–CH8 OFF**, keeping gain/SRB1 consistent with the recorded session. Calibration must be repeated whenever restarting or changing sensor placement/configuration.
 
-## 2. Dongle trên Jetson, UI trên máy Huy
+## 2. Dongle on Jetson, UI on laptop
 
-Không mở OpenBCI GUI dùng dongle trên Jetson. Cửa sổ thứ nhất trên máy Huy:
+Do not leave OpenBCI GUI using the dongle on the Jetson. In the first terminal on the laptop:
 
 ```bash
 ssh -L 18765:127.0.0.1:18765 h115labrehab@100.123.93.32
@@ -27,40 +27,40 @@ cd ~/Embedded
 ./run_server.sh
 ```
 
-Giữ terminal này mở. Cửa sổ thứ hai trên máy Huy:
+Keep this terminal open. In a second terminal on the laptop:
 
 ```bash
 cd ~/aeroloop_gazebo_classic
 ./Embedded/run_ui.sh
 ```
 
-UI tên **Aeroloop · Jetson EMG · Three gestures**. Chờ **LIVE**, rồi calibration ba mode như phần 1. Jetson đọc dongle, lọc và nhận dạng; máy Huy chỉ hiển thị và gửi thao tác calibration.
+The UI window is titled **Aeroloop · Jetson EMG · Three gestures**. Wait for **LIVE**, then calibrate the three gestures as in Section 1. The Jetson reads the dongle, filters, and classifies; the laptop only displays telemetry and sends calibration actions.
 
-Service tự đặt **CH1–CH4 ON / Normal, Bias Include OFF, SRB2 OFF; CH5–CH8 OFF**. Gain/SRB1 giữ theo board. Đã xác nhận hai thanh ghi Bias bằng `0x00` trong phiên ngày 06/11/2026.
+The service automatically sets **CH1–CH4 ON / Normal, Bias Include OFF, SRB2 OFF; CH5–CH8 OFF**. Gain/SRB1 remain as configured on the board. Both Bias registers were verified as `0x00` during the 2026-11-06 session.
 
-Raw CSV, calibration và cấu hình được lưu tại `~/Embedded/sessions/<time>/` trên Jetson. Đóng UI sẽ dừng service và giải phóng dongle; muốn chạy lại thì mở lại service và UI. Chi tiết: [README_GESTURE.md](README_GESTURE.md).
+Raw CSV, calibration, and configuration files are saved to `~/Embedded/sessions/<time>/` on the Jetson. Closing the UI stops the service and releases the dongle; restart both the service and UI to run again. Details: [README_GESTURE.md](README_GESTURE.md).
 
-## 3. Chỉ test Jetson đọc dongle, không UI/nhận dạng
+## 3. Jetson dongle capture test only (no UI or classification)
 
-Chạy trong terminal SSH trên Jetson khi service và OpenBCI GUI đã dừng:
+Run inside an SSH terminal on the Jetson after stopping the service and OpenBCI GUI:
 
 ```bash
 cd ~/Embedded
 ./run_test.sh --port /dev/ttyUSB0 --seconds 10
 ```
 
-Raw CSV và báo cáo lưu ở `~/Embedded/recordings/`. Lệnh này chỉ kiểm tra thu mẫu, không áp dụng cấu hình kênh ở phần 2.
+Raw CSV and report files are saved under `~/Embedded/recordings/`. This command only verifies sample acquisition and does not apply the channel settings from Section 2.
 
-## Dung lượng
+## Disk usage
 
-Đo ngày 06/11/2026: `Embedded` trên máy Huy khoảng **100 KB**; `~/Embedded` trên Jetson khoảng **241 MB**. Con số trên máy Huy không bao gồm thư mục độc lập `Launch/UI/EMG_RAW_WORKING` và dữ liệu train trong đó. CSV tiếp tục tăng khi đang thu.
+Measured on 2026-11-06: `Embedded` on the laptop is about **100 KB**; `~/Embedded` on the Jetson is about **241 MB**. The laptop figure excludes the standalone `Launch/UI/EMG_RAW_WORKING` folder and its training data. CSV files continue to grow while recording.
 
 ```bash
-# Máy Huy
+# Laptop
 du -sh ~/aeroloop_gazebo_classic/Embedded
 du -sh ~/aeroloop_gazebo_classic/Launch/UI/EMG_RAW_WORKING
 # Jetson
 du -sh ~/Embedded
 ```
 
-Cả hai UI đều chỉ test EMG, không gửi lệnh drone. Calibration không phải phép đo độ chính xác độc lập.
+Both UIs are read-only EMG test tools and send no drone commands. Live calibration is not an independent accuracy benchmark.
