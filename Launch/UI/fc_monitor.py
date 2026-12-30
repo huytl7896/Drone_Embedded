@@ -16,7 +16,7 @@ from fc_bench import (BenchDesk, SerialMSP, receiver_features, reboot_with_featu
 from transport import channels_for, frame, mode_ranges
 
 MONITOR_BENCH_THROTTLE_LIMIT = 2000
-DEFAULT_TAKEOFF_THROTTLE = 1600
+DEFAULT_TAKEOFF_THROTTLE = 1550
 DEFAULT_TAKEOFF_DURATION = 0.8
 DEFAULT_LAND_FLOOR = 1150
 DEFAULT_LAND_DURATION = 2.5
