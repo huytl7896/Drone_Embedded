@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 from tkinter import ttk
 
-from app import BG, CYAN, MUTED, button as ui_button, label
+from app import BG, CYAN, MUTED, ORANGE, button as ui_button, label
 
 from fc_bench import (BenchDesk, SerialMSP, receiver_features, reboot_with_features,
                       require_disarmed)
@@ -18,7 +18,12 @@ from transport import channels_for, frame, mode_ranges
 MONITOR_BENCH_THROTTLE_LIMIT = 2000
 DEFAULT_TAKEOFF_THROTTLE = 1600
 DEFAULT_TAKEOFF_DURATION = 0.8
-COMMANDS = (2, 3, 36, 64, 34, 119, 101, 150, 105, 108, 110, 104, 109, 106, 116)
+DEFAULT_LAND_FLOOR = 1150
+DEFAULT_LAND_DURATION = 2.5
+GYRO_RAW_SCALE = 4.096  # Betaflight Configurator MSP_RAW_IMU dps scale (MPU6000)
+GYRO_DRIFT_WARN_DPS = 0.6
+YAW_DRIFT_WARN_DPS = 0.45
+COMMANDS = (2, 3, 36, 64, 34, 119, 101, 150, 105, 108, 110, 104, 109, 106, 116, 102)
 def position_hold_active(box_names, box_ids, status):
     names = box_names.decode('ascii', errors='replace').rstrip(';').split(';')
     if len(names) != len(box_ids) or len(status) < 10:
@@ -271,7 +276,7 @@ def stream(client, msp, receiver):
     pending = bytearray()
     session_start = time.monotonic()
     next_status = next_snapshot = next_optional = 0
-    optional = (108, 110, 104, 109, 106)
+    optional = (108, 110, 104, 109, 106, 102)
     instrument = 0
     rc_timeouts = 0
     status = b''
@@ -336,7 +341,9 @@ def stream(client, msp, receiver):
                 instrument = (instrument + 1) % len(optional)
                 sensors, = struct.unpack_from('<H', status, 4)
                 try:
-                    if (command != 109 or sensors & 2) and (command != 106 or sensors & 8):
+                    if command == 102 and receiver and receiver.actual_armed:
+                        pass  # Skip raw IMU gyro-drift check while armed to save UART bandwidth.
+                    elif (command != 109 or sensors & 2) and (command != 106 or sensors & 8):
                         snapshot[command] = msp.request(command, timeout=.05 if receiver else .12).hex()
                 except OSError:
                     snapshot.pop(command, None)
@@ -451,16 +458,26 @@ class MonitorDesk(BenchDesk):
 
     def __init__(self, msp, throttle_limit=MONITOR_BENCH_THROTTLE_LIMIT,
                  takeoff_throttle=DEFAULT_TAKEOFF_THROTTLE,
-                 takeoff_duration=DEFAULT_TAKEOFF_DURATION):
+                 takeoff_duration=DEFAULT_TAKEOFF_DURATION,
+                 land_floor=DEFAULT_LAND_FLOOR,
+                 land_duration=DEFAULT_LAND_DURATION):
         self._requested_limit = throttle_limit
         self.throttle_limit = throttle_limit
         self.takeoff_throttle = takeoff_throttle
         self.takeoff_duration = takeoff_duration
+        self.land_floor = land_floor
+        self.land_duration = land_duration
         self._takeoff_after = None
         self._takeoff_started_at = None
         self._takeoff_start = 1000
         self._takeoff_target = None
         self._in_takeoff_step = False
+        self._land_after = None
+        self._land_started_at = None
+        self._land_start = 1000
+        self._in_land_step = False
+        self._hdg_history = []
+        self._gyro_warning = ''
         self._tx_blocked_for_failsafe = False
         self._last_tx_at = 0.0
         self._dirty = False
@@ -478,8 +495,15 @@ class MonitorDesk(BenchDesk):
         self.takeoff_button.configure(state='disabled', bg='#2a3342')
         if land_widget is not None:
             self.takeoff_button.pack(side='left', padx=4, before=land_widget)
+            land_widget.configure(command=self.start_land, state='disabled',
+                                  bg='#2a3342', fg=BG, activebackground=ORANGE,
+                                  activeforeground=BG)
+            self.land_button = land_widget
         else:
             self.takeoff_button.pack(side='left', padx=4)
+            self.land_button = ui_button(controls, 'LAND', self.start_land)
+            self.land_button.configure(state='disabled', bg='#2a3342', fg=BG)
+            self.land_button.pack(side='left', padx=4)
         self.disarm_buttons = [
             widget for widget in controls.winfo_children()
             if isinstance(widget, tk.Button) and widget['text'] in ('DISARM', 'EMERGENCY STOP / SPACE')
@@ -487,6 +511,7 @@ class MonitorDesk(BenchDesk):
         for button in self.disarm_buttons:
             button.configure(state='disabled')
         self.install_emergency_keys(self.takeoff_button)
+        self.install_emergency_keys(self.land_button)
         self.title('Aeroloop Flight Desk · FC monitor')
         self.arm_sequence = 0
         self.arm_requested = False
@@ -588,6 +613,8 @@ class MonitorDesk(BenchDesk):
             return 'ARM FC first before takeoff'
         if self._takeoff_target is not None:
             return 'TAKEOFF ramp in progress'
+        if self._land_started_at is not None:
+            return 'LAND ramp in progress'
         if (self.roll, self.pitch, self.yaw) != (1500, 1500, 1500):
             return 'Center Roll/Pitch/Yaw before takeoff'
         target = self.takeoff_target()
@@ -651,9 +678,79 @@ class MonitorDesk(BenchDesk):
         self.arm_result.configure(text=f'TAKEOFF ramp → {self._takeoff_target} ({value}) · Space/drag to cancel')
         self._takeoff_after = self.after(20, self._step_takeoff)
 
+    def land_blocker(self):
+        snapshot = self.msp.last
+        if time.monotonic() - self.msp.updated_at >= .8 or not snapshot.get('control'):
+            return 'Waiting for Jetson control link'
+        if not self.was_armed or not self.arm_requested:
+            return 'FC is not armed'
+        if self._land_started_at is not None:
+            return 'LAND ramp in progress'
+        if snapshot.get('error') and snapshot.get('arm_sequence') == self.arm_sequence:
+            return snapshot['error']
+        return None
+
+    def start_land(self):
+        blocker = self.land_blocker()
+        if blocker:
+            self.arm_result.configure(text=blocker)
+            return
+        self.cancel_takeoff()
+        if self.throttle_preview <= self.land_floor:
+            self.disarm()
+            self.arm_result.configure(text='LAND done · DISARM sent · throttle 1000')
+            return
+        self._land_start = self.throttle_preview
+        self._land_started_at = time.monotonic()
+        self.land_button.configure(state='disabled', bg='#2a3342')
+        self.arm_result.configure(
+            text=f'LAND ramp {self._land_start} → {self.land_floor} → DISARM · Space/drag to cancel')
+        self._step_land()
+
+    def cancel_land(self, message=None):
+        if self._land_after is not None:
+            try:
+                self.after_cancel(self._land_after)
+            except tk.TclError:
+                pass
+            self._land_after = None
+        was_active = self._land_started_at is not None
+        self._land_started_at = None
+        if was_active and message:
+            self.arm_result.configure(text=message)
+
+    def _step_land(self):
+        self._land_after = None
+        if self._land_started_at is None:
+            return
+        connected = time.monotonic() - self.msp.updated_at < .8 and bool(self.msp.last.get('control'))
+        if not connected or not self.was_armed or not self.arm_requested:
+            self.cancel_land('LAND cancelled · FC not armed or link lost')
+            return
+        elapsed = time.monotonic() - self._land_started_at
+        fraction = min(1.0, elapsed / max(0.2, self.land_duration))
+        value = round(self._land_start - fraction * (self._land_start - self.land_floor))
+        self._in_land_step = True
+        try:
+            self.throttle_axis.show(value)
+            self.throttle_input(value)
+        finally:
+            self._in_land_step = False
+        self._schedule_transmit(force=fraction >= 1.0)
+        if fraction >= 1.0:
+            self._land_started_at = None
+            self.disarm()
+            self.arm_result.configure(text='LAND done · DISARM sent · throttle 1000')
+            return
+        self.arm_result.configure(
+            text=f'LAND ramp → {self.land_floor} ({value}) → DISARM · Space/drag to cancel')
+        self._land_after = self.after(20, self._step_land)
+
     def throttle_input(self, value):
         if not self._in_takeoff_step and self._takeoff_target is not None:
             self.cancel_takeoff('TAKEOFF cancelled · manual throttle')
+        if not self._in_land_step and self._land_started_at is not None:
+            self.cancel_land('LAND cancelled · manual throttle')
         super().throttle_input(value)
         self._schedule_transmit(force=self.throttle_preview == 1000)
 
@@ -667,6 +764,7 @@ class MonitorDesk(BenchDesk):
 
     def disarm(self):
         self.cancel_takeoff()
+        self.cancel_land()
         self.arm_requested = False
         self._tx_blocked_for_failsafe = False
         self._suppress_tx = True
@@ -716,10 +814,43 @@ class MonitorDesk(BenchDesk):
                 and position_hold_active(*(bytes.fromhex(snapshot[key]) for key in keys))):
             self.cards['FLIGHT MODE'].configure(text='POSITION HOLD')
 
+    def update_gyro_warning(self, connected):
+        if not connected or self.was_armed:
+            self._hdg_history.clear()
+            self._gyro_warning = ''
+            return
+        now = time.monotonic()
+        snapshot = self.msp.last
+        gyro_warn = ''
+        raw = snapshot.get('102')
+        if raw:
+            data = bytes.fromhex(raw)
+            if len(data) >= 12:
+                gx, gy, gz = (value / GYRO_RAW_SCALE for value in struct.unpack_from('<3h', data, 6))
+                if max(abs(gx), abs(gy), abs(gz)) >= GYRO_DRIFT_WARN_DPS:
+                    gyro_warn = f'GYRO DRIFT ({gx:+.2f}, {gy:+.2f}, {gz:+.2f} °/s) · Keep still & reboot FC'
+        if not gyro_warn and '108' in snapshot:
+            att = bytes.fromhex(snapshot['108'])
+            if len(att) == 6:
+                hdg = struct.unpack('<3h', att)[2] % 360
+                self._hdg_history.append((now, hdg))
+                cutoff = now - 2.0
+                while len(self._hdg_history) > 2 and self._hdg_history[0][0] < cutoff:
+                    self._hdg_history.pop(0)
+                t0, h0 = self._hdg_history[0]
+                dt = now - t0
+                if dt >= 1.5:
+                    delta = (hdg - h0 + 180) % 360 - 180
+                    rate = delta / dt
+                    if abs(rate) >= YAW_DRIFT_WARN_DPS:
+                        gyro_warn = f'GYRO/YAW DRIFT ({rate:+.2f} °/s) · Keep still & reboot FC'
+        self._gyro_warning = gyro_warn
+
     def poll(self):
         super().poll()
         self.update_position_status()
         connected = time.monotonic() - self.msp.updated_at < .8 and bool(self.msp.last.get('control'))
+        self.update_gyro_warning(connected)
         supported = self.msp.last.get('supported_modes', [])
         if connected and supported and self.selected_mode.get() not in supported and not self.was_armed and not self.arm_requested:
             self.selected_mode.set(supported[0])
@@ -738,12 +869,17 @@ class MonitorDesk(BenchDesk):
                 self.throttle_axis.draw()
                 self.throttle_input(min(self.throttle_preview, effective_limit))
                 self.takeoff_button.configure(text=f'TAKEOFF ({self.takeoff_target()})')
-        if connected and self.status['text'] == 'UART connected · read-only telemetry':
-            self.status.configure(text='Jetson connected · MSP RX bench control')
+        if connected and self._gyro_warning:
+            self.status.configure(text=self._gyro_warning, fg=ORANGE)
+        elif connected and self.status['text'] in ('UART connected · read-only telemetry', self._gyro_warning):
+            self.status.configure(text='Jetson connected · MSP RX bench control', fg=CYAN)
             self.cards['RC INPUT'].configure(text='MSP RX')
+        elif connected and self.status['text'].startswith(('GYRO DRIFT', 'GYRO/YAW DRIFT')):
+            self.status.configure(text='Jetson connected · MSP RX bench control', fg=CYAN)
         error = self.msp.last.get('error')
         if error and self.msp.last.get('arm_sequence') == self.arm_sequence:
             self.cancel_takeoff()
+            self.cancel_land()
             if 'Yielded to FC failsafe' in error and self.was_armed:
                 self._tx_blocked_for_failsafe = True
             elif not self.was_armed:
@@ -761,7 +897,15 @@ class MonitorDesk(BenchDesk):
             self._tx_blocked_for_failsafe = False
             if self._takeoff_target is not None:
                 self.cancel_takeoff('TAKEOFF cancelled · FC not armed')
-        if self._takeoff_target is not None:
+            if self._land_started_at is not None:
+                self.cancel_land('LAND cancelled · FC not armed')
+        if self._land_started_at is not None:
+            if not connected or not self.was_armed or not self.arm_requested:
+                self.cancel_land('LAND cancelled · FC not armed or link lost')
+            else:
+                self.arm_result.configure(
+                    text=f'LAND ramp → {self.land_floor} ({self.throttle_preview}) → DISARM · Space/drag to cancel')
+        elif self._takeoff_target is not None:
             if not connected or not self.was_armed or not self.arm_requested:
                 self.cancel_takeoff('TAKEOFF cancelled · FC not armed or link lost')
             else:
@@ -774,6 +918,10 @@ class MonitorDesk(BenchDesk):
         if self.takeoff_button['state'] != takeoff_state:
             self.takeoff_button.configure(state=takeoff_state,
                                           bg=CYAN if takeoff_state == 'normal' else '#2a3342')
+        land_state = 'disabled' if self.land_blocker() else 'normal'
+        if self.land_button['state'] != land_state:
+            self.land_button.configure(state=land_state,
+                                       bg=ORANGE if land_state == 'normal' else '#2a3342')
         blocker = self.arm_blocker()
         state = 'disabled' if blocker else 'normal'
         if self.arm_button['state'] != state:
@@ -795,6 +943,10 @@ def main():
                         help=f'TAKEOFF ramp target throttle (1000-2000, default {DEFAULT_TAKEOFF_THROTTLE})')
     parser.add_argument('--takeoff-duration', type=float, default=DEFAULT_TAKEOFF_DURATION,
                         help=f'TAKEOFF ramp duration in seconds (0.2-3.0, default {DEFAULT_TAKEOFF_DURATION})')
+    parser.add_argument('--land-floor', type=int, default=DEFAULT_LAND_FLOOR,
+                        help=f'LAND ramp floor throttle before auto-disarm (1000-1600, default {DEFAULT_LAND_FLOOR})')
+    parser.add_argument('--land-duration', type=float, default=DEFAULT_LAND_DURATION,
+                        help=f'LAND ramp duration in seconds (0.5-10.0, default {DEFAULT_LAND_DURATION})')
     parser.add_argument('--port', type=int, default=18766)
     parser.add_argument('--uart', default='/dev/ttyTHS1')
     args = parser.parse_args()
@@ -804,6 +956,10 @@ def main():
         parser.error('--takeoff-throttle must be between 1000 and 2000')
     if not 0.2 <= args.takeoff_duration <= 3.0:
         parser.error('--takeoff-duration must be between 0.2 and 3.0')
+    if not 1000 <= args.land_floor <= 1600:
+        parser.error('--land-floor must be between 1000 and 1600')
+    if not 0.5 <= args.land_duration <= 10.0:
+        parser.error('--land-duration must be between 0.5 and 10.0')
     if args.serve:
         serve(args.port, args.uart, args.control, throttle_limit=args.throttle_limit)
     else:
@@ -812,7 +968,9 @@ def main():
             # Allow the initial snapshot to arrive without blocking Tk.
             view = MonitorDesk(msp, throttle_limit=args.throttle_limit,
                                takeoff_throttle=args.takeoff_throttle,
-                               takeoff_duration=args.takeoff_duration)
+                               takeoff_duration=args.takeoff_duration,
+                               land_floor=args.land_floor,
+                               land_duration=args.land_duration)
             try:
                 view.mainloop()
             finally:
